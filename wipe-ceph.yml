@@ -1,0 +1,500 @@
+# Copyright (C) 2026 Red Hat, Inc.
+#
+# This program is free software: you can redistribute it and/or modify it under
+# the terms of the GNU General Public License as published by the Free Software
+# Foundation, either version 3 of the License, or (at your option) any later
+# version.
+#
+# This program is distributed in the hope that it will be useful, but WITHOUT ANY
+# WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A
+# PARTICULAR PURPOSE.  See the GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License along with
+# this program.  If not, see <https://www.gnu.org/licenses/>.
+---
+
+# Complete Ceph Wipe Playbook
+# 1. Unmount Ceph filesystems & stop all Ceph services, containers, and processes
+# 2. Wipe /etc/ceph, /var/lib/ceph, /var/log/ceph, and related runtime/state files
+# 3. Wipe all OSD disks, LVM volumes, volume groups, and disk signatures
+# 4. Remove all Ceph packages, repos, and binaries
+
+- name: Shut down all Ceph services and containers across all hosts
+  hosts: all
+  become: yes
+  tasks:
+    - name: Unmount /cephfs mountpoint if present
+      mount:
+        path: /cephfs
+        state: unmounted
+      ignore_errors: yes
+
+    - name: Remove immutable attribute from /cephfs directory if set
+      ansible.builtin.shell: chattr -i /cephfs 2>/dev/null || true
+      ignore_errors: yes
+
+    - name: Unmount any active Ceph / FUSE filesystems
+      ansible.builtin.shell: umount -a -t ceph,fuse.ceph-fuse -f -l 2>/dev/null || true
+      ignore_errors: yes
+
+    - name: Unmap any active RBD block devices
+      ansible.builtin.shell: |
+        rbd-nbd unmap --all 2>/dev/null || true
+        rbd unmap -a 2>/dev/null || true
+      ignore_errors: yes
+
+    - name: Discover existing Ceph cluster FSIDs on host
+      ansible.builtin.shell: |
+        set -o pipefail
+        {
+          if [ -d /var/lib/ceph ]; then
+            find /var/lib/ceph -maxdepth 1 -mindepth 1 -type d -exec basename {} \; | grep -E '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' || true
+          fi
+          if [ -f /etc/ceph/ceph.conf ]; then
+            awk -F'=' '/fsid/{gsub(/[ \t]/,"",$2); print $2}' /etc/ceph/ceph.conf 2>/dev/null || true
+          fi
+          if command -v cephadm >/dev/null 2>&1; then
+            cephadm ls 2>/dev/null | grep -oE '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}' || true
+          fi
+        } | sort -u
+      register: discovered_fsids
+      changed_when: false
+      failed_when: false
+
+    - name: Purge cluster via cephadm if available
+      ansible.builtin.shell: "cephadm rm-cluster --fsid {{ item }} --force --zap-osds"
+      loop: "{{ discovered_fsids.stdout_lines | default([]) }}"
+      ignore_errors: yes
+      when: discovered_fsids.stdout_lines is defined and (discovered_fsids.stdout_lines | length > 0)
+
+    - name: Stop and disable known Ceph systemd targets, services, and timers
+      ansible.builtin.systemd:
+        name: "{{ item }}"
+        state: stopped
+        enabled: no
+      loop:
+        - ceph.target
+        - ceph-log-rotate.timer
+        - ceph-log-rotate.service
+        - ceph-gather.service
+      ignore_errors: yes
+
+    - name: Stop all running Ceph systemd services dynamically
+      ansible.builtin.shell: |
+        units=$(systemctl list-units --type=service --type=target --type=timer --all --no-legend 'ceph*' 2>/dev/null | awk '{print $1}')
+        if [ -n "$units" ]; then
+          echo "$units" | xargs -r systemctl stop || true
+        fi
+      ignore_errors: yes
+
+    - name: Disable all Ceph systemd unit files dynamically
+      ansible.builtin.shell: |
+        unit_files=$(systemctl list-unit-files --all --no-legend 'ceph*' 2>/dev/null | awk '{print $1}')
+        if [ -n "$unit_files" ]; then
+          echo "$unit_files" | xargs -r systemctl disable || true
+        fi
+      ignore_errors: yes
+
+    - name: Stop and remove all Ceph and monitoring Podman containers
+      ansible.builtin.shell: |
+        if command -v podman >/dev/null 2>&1; then
+          # Remove containers by name pattern
+          podman ps -a --filter "name=ceph-" --format "{{ '{{.ID}}' }}" | xargs -r podman rm -f 2>/dev/null || true
+          # Remove containers by image pattern (ceph, prometheus, grafana, alertmanager, node-exporter)
+          podman ps -a --format "{{ '{{.ID}} {{.Image}}' }}" | grep -E 'ceph|prometheus|grafana|alertmanager|node-exporter' | awk '{print $1}' | xargs -r podman rm -f 2>/dev/null || true
+          # Remove any leftover pods
+          podman pod ps --format "{{ '{{.Id}}' }}" | xargs -r podman pod rm -f 2>/dev/null || true
+        fi
+      ignore_errors: yes
+
+    - name: Stop and remove all Ceph and monitoring Docker containers (if docker present)
+      ansible.builtin.shell: |
+        if command -v docker >/dev/null 2>&1; then
+          docker ps -a --filter "name=ceph-" --format "{{ '{{.ID}}' }}" | xargs -r docker rm -f 2>/dev/null || true
+          docker ps -a --format "{{ '{{.ID}} {{.Image}}' }}" | grep -E 'ceph|prometheus|grafana|alertmanager|node-exporter' | awk '{print $1}' | xargs -r docker rm -f 2>/dev/null || true
+        fi
+      ignore_errors: yes
+
+    - name: Kill lingering Ceph daemon processes
+      ansible.builtin.shell: |
+        killall -9 ceph-mon ceph-osd ceph-mgr ceph-mds ceph-fuse radosgw ceph-crash 2>/dev/null || true
+        pkill -9 -f 'ceph-' 2>/dev/null || true
+      ignore_errors: yes
+
+    - name: Remove Ceph systemd unit files
+      ansible.builtin.shell: |
+        rm -f /etc/systemd/system/ceph* \
+              /etc/systemd/system/multi-user.target.wants/ceph* \
+              /etc/systemd/system/timers.target.wants/ceph* \
+              /etc/systemd/system/ceph-log-rotate.* \
+              /etc/systemd/system/ceph-gather.service
+        systemctl daemon-reload
+        systemctl reset-failed 2>/dev/null || true
+      ignore_errors: yes
+
+
+- name: Wipe Ceph directories, logs, configs, and state files
+  hosts: all
+  become: yes
+  tasks:
+    - name: Remove Ceph configuration directory (/etc/ceph)
+      ansible.builtin.file:
+        path: /etc/ceph
+        state: absent
+
+    - name: Remove Ceph runtime data directory (/var/lib/ceph)
+      ansible.builtin.file:
+        path: /var/lib/ceph
+        state: absent
+
+    - name: Remove Ceph log directory (/var/log/ceph)
+      ansible.builtin.file:
+        path: /var/log/ceph
+        state: absent
+
+    - name: Remove Ceph run directories (/run/ceph, /var/run/ceph)
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - /run/ceph
+        - /var/run/ceph
+
+    - name: Remove Ceph logrotate configuration
+      ansible.builtin.file:
+        path: /etc/logrotate.d/ceph
+        state: absent
+
+    - name: Remove Ceph cluster spec and helper scripts
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - "{{ ssh_user_home }}/cluster.spec"
+        - /root/cluster.spec
+        - /root/ceph-gather.py
+        - /ceph-gather.py
+        - /root/crontab
+
+    - name: Clear root crontab if configured for ceph logrotate
+      ansible.builtin.shell: |
+        if crontab -l 2>/dev/null | grep -q "logrotate.*ceph"; then
+          crontab -r 2>/dev/null || true
+        fi
+      ignore_errors: yes
+
+    - name: Clean up crash directory contents
+      ansible.builtin.shell: rm -rf /crash/*
+      ignore_errors: yes
+
+    - name: Remove /cephfs directory if empty
+      ansible.builtin.file:
+        path: /cephfs
+        state: absent
+      ignore_errors: yes
+
+
+- name: Wipe all OSD disks, LVM volumes, volume groups, and signatures
+  hosts: all
+  become: yes
+  tasks:
+    - name: Clear Ceph LVM logical volumes
+      ansible.builtin.shell: |
+        lvremove --yes --force /dev/ceph*/* 2>/dev/null || true
+        lvs --noheadings -o lv_path,vg_name 2>/dev/null | grep ceph | awk '{print $1}' | xargs -r lvremove --yes --force 2>/dev/null || true
+      ignore_errors: yes
+
+    - name: Remove Ceph LVM volume groups
+      ansible.builtin.shell: |
+        vgs --noheadings -o vg_name 2>/dev/null | grep ceph | awk '{print $1}' | xargs -r vgremove --yes --force 2>/dev/null || true
+      ignore_errors: yes
+
+    - name: Remove Ceph LVM physical volumes
+      ansible.builtin.shell: |
+        pvs --noheadings -o pv_name,vg_name 2>/dev/null | grep ceph | awk '{print $1}' | xargs -r pvremove --yes --force 2>/dev/null || true
+      ignore_errors: yes
+
+    - name: Check if cluster.json exists
+      ansible.builtin.stat:
+        path: "{{ playbook_dir }}/cluster.json"
+      register: cluster_json_stat
+      delegate_to: localhost
+      become: no
+      run_once: true
+
+    - name: Read cluster.json if present
+      ansible.builtin.set_fact:
+        cluster_cfg: "{{ lookup('file', playbook_dir ~ '/cluster.json') | from_json }}"
+      when: cluster_json_stat.stat.exists
+      delegate_to: localhost
+      become: no
+      run_once: true
+
+    - name: Compute OSD devices from cluster.json
+      ansible.builtin.set_fact:
+        configured_osd_devices: >-
+          {{
+            (
+              (
+                (hostvars['localhost']['cluster_cfg'].nodes | default([]))
+                | selectattr('group', 'defined')
+                | selectattr('group', 'equalto', 'osds')
+                | map(attribute='osd_devices_by_host')
+                | list
+              )
+              +
+              (
+                (hostvars['localhost']['cluster_cfg'].nodes | default([]))
+                | selectattr('groups', 'defined')
+                | selectattr('groups', 'contains', 'osds')
+                | map(attribute='osd_devices_by_host')
+                | list
+              )
+            ) | first | default({})
+          }}
+      when:
+        - hostvars['localhost']['cluster_cfg'] is defined
+        - hostvars['localhost']['cluster_cfg'].nodes is defined
+
+    - name: Find dynamically attached Ceph block devices
+      ansible.builtin.shell: |
+        set -o pipefail
+        {
+          # Devices with ceph / bluestore / lvm signatures
+          blkid -t TYPE=ceph_bluestore -o device 2>/dev/null || true
+          blkid -t TYPE=ceph_journal -o device 2>/dev/null || true
+          blkid -t TYPE=ceph_data -o device 2>/dev/null || true
+          blkid -t TYPE=ceph_block -o device 2>/dev/null || true
+          # Disks holding ceph volume groups
+          pvs --noheadings -o pv_name,vg_name 2>/dev/null | grep -i ceph | awk '{print $1}' || true
+          # Partitions with Ceph GUID partition types (BlueStore / OSD / Journal)
+          lsblk -p -r -n -o NAME,PARTTYPE 2>/dev/null | grep -iE '4fbd7e29-9d25-41b8-afd0-062c0ceff05d|45b0969e-9b03-4f30-b4c6-b4b80ceff106|4fbd7e38-9d25-41b8-afd0-062c0ceff05d|89c57f98-2fe5-4dc0-89c1-f3ad0ceff2be' | awk '{print $1}' || true
+        } | sort -u
+      register: dynamic_devices
+      changed_when: false
+      failed_when: false
+
+    - name: Compute initial candidate list of devices to wipe
+      ansible.builtin.set_fact:
+        raw_devices_to_wipe: >-
+          {{
+            (
+              (configured_osd_devices.get(inventory_hostname, []) if configured_osd_devices is defined else [])
+              +
+              (dynamic_devices.stdout_lines | default([]))
+            ) | unique | reject('equalto', '') | list
+          }}
+
+    - name: Filter out system, boot, root, swap, and mounted devices from wipe list
+      ansible.builtin.shell: |
+        python3 - <<'EOF'
+        import sys, os, subprocess, json
+
+        raw_candidates = json.loads('''{{ raw_devices_to_wipe | to_json }}''')
+        protected = set()
+
+        # 1. Mount points from findmnt and /proc/mounts
+        try:
+            out = subprocess.run(['findmnt', '-rno', 'SOURCE'], capture_output=True, text=True).stdout
+            for line in out.splitlines():
+                line = line.strip()
+                if line.startswith('/dev/'):
+                    dev = line.split('[')[0]
+                    protected.add(dev)
+                    try:
+                        protected.add(os.path.realpath(dev))
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+
+        try:
+            with open('/proc/mounts', 'r') as f:
+                for line in f:
+                    parts = line.split()
+                    if len(parts) >= 2 and parts[0].startswith('/dev/'):
+                        dev = parts[0].split('[')[0]
+                        protected.add(dev)
+                        try:
+                            protected.add(os.path.realpath(dev))
+                        except Exception:
+                            pass
+        except Exception:
+            pass
+
+        # 2. Swap devices from /proc/swaps
+        try:
+            with open('/proc/swaps', 'r') as f:
+                for line in f.readlines()[1:]:
+                    parts = line.split()
+                    if parts and parts[0].startswith('/dev/'):
+                        protected.add(parts[0])
+                        try:
+                            protected.add(os.path.realpath(parts[0]))
+                        except Exception:
+                            pass
+        except Exception:
+            pass
+
+        # 3. Non-Ceph LVM PVs
+        try:
+            pvs = subprocess.run(['pvs', '--noheadings', '-o', 'pv_name,vg_name'], capture_output=True, text=True).stdout
+            for line in pvs.splitlines():
+                parts = line.strip().split()
+                if len(parts) >= 2:
+                    pv, vg = parts[0], parts[1]
+                    if 'ceph' not in vg.lower():
+                        protected.add(pv)
+                        try:
+                            protected.add(os.path.realpath(pv))
+                        except Exception:
+                            pass
+        except Exception:
+            pass
+
+        # 4. Resolve all ancestors (parents) and descendants (children/partitions) of protected devices
+        all_protected = set(protected)
+        for dev in list(protected):
+            try:
+                res = subprocess.run(['lsblk', '-p', '-r', '-s', '-n', '-o', 'NAME', dev], capture_output=True, text=True)
+                for l in res.stdout.splitlines():
+                    if l.strip():
+                        all_protected.add(l.strip())
+                        try:
+                            all_protected.add(os.path.realpath(l.strip()))
+                        except Exception:
+                            pass
+            except Exception:
+                pass
+            try:
+                res = subprocess.run(['lsblk', '-p', '-r', '-n', '-o', 'NAME', dev], capture_output=True, text=True)
+                for l in res.stdout.splitlines():
+                    if l.strip():
+                        all_protected.add(l.strip())
+                        try:
+                            all_protected.add(os.path.realpath(l.strip()))
+                        except Exception:
+                            pass
+            except Exception:
+                pass
+
+        safe = []
+        for cand in raw_candidates:
+            cand = cand.strip()
+            if not cand or not os.path.exists(cand):
+                continue
+            real_cand = os.path.realpath(cand)
+            if cand in all_protected or real_cand in all_protected:
+                continue
+            try:
+                res = subprocess.run(['lsblk', '-p', '-r', '-n', '-o', 'MOUNTPOINT', cand], capture_output=True, text=True)
+                mounts = [m for m in res.stdout.splitlines() if m.strip()]
+                if mounts:
+                    continue
+            except Exception:
+                pass
+            safe.append(cand)
+
+        print(json.dumps(safe))
+        EOF
+      register: safe_devices_json
+      changed_when: false
+
+    - name: Set validated safe OSD devices fact
+      ansible.builtin.set_fact:
+        osd_devices_to_wipe: "{{ safe_devices_json.stdout | from_json }}"
+
+    - name: Wipe filesystem signatures and partition tables from validated OSD devices
+      ansible.builtin.shell: |
+        dev="{{ item }}"
+        [ -b "$dev" ] || exit 0
+
+        # Inline safety assertions to guarantee boot, root, swap, and mounted disks are never touched
+        if findmnt -n -o SOURCE "$dev" >/dev/null 2>&1 || grep -q "^$dev " /proc/mounts 2>/dev/null; then
+          echo "CRITICAL: $dev is currently mounted. Skipping!" >&2
+          exit 0
+        fi
+
+        if lsblk -p -r -n -o MOUNTPOINT "$dev" 2>/dev/null | grep -qv '^$'; then
+          echo "CRITICAL: $dev contains mounted partitions. Skipping!" >&2
+          exit 0
+        fi
+
+        if grep -q "^$dev " /proc/swaps 2>/dev/null || swapon --show=NAME --noheadings 2>/dev/null | grep -q "^$dev"; then
+          echo "CRITICAL: $dev is active swap. Skipping!" >&2
+          exit 0
+        fi
+
+        root_src=$(findmnt -n -o SOURCE / 2>/dev/null || true)
+        if [ -n "$root_src" ]; then
+          root_ancestors=$(lsblk -p -r -s -n -o NAME "$root_src" 2>/dev/null || echo "$root_src")
+          if echo "$root_ancestors" | grep -qx "$dev" || [ "$(realpath "$root_src" 2>/dev/null)" = "$(realpath "$dev" 2>/dev/null)" ]; then
+            echo "CRITICAL: $dev is the root disk ($root_src). Skipping!" >&2
+            exit 0
+          fi
+        fi
+
+        # Wipe all signatures on device and partitions
+        wipefs -a -f "${dev}"* 2>/dev/null || true
+        wipefs -a -f "${dev}" 2>/dev/null || true
+        # Zap GPT and MBR data structures
+        if command -v sgdisk >/dev/null 2>&1; then
+          sgdisk --zap-all "${dev}" 2>/dev/null || true
+        fi
+        # Zero out the beginning and end of the block device (headers and backup GPT / BlueStore labels)
+        dd if=/dev/zero of="${dev}" bs=1M count=100 oflag=direct conv=fsync status=none 2>/dev/null || dd if=/dev/zero of="${dev}" bs=1M count=100 conv=fsync status=none 2>/dev/null || true
+        total_sectors=$(blockdev --getsz "${dev}" 2>/dev/null || echo 0)
+        if [ "$total_sectors" -gt 204800 ]; then
+          seek_pos=$(( (total_sectors / 2048) - 100 ))
+          dd if=/dev/zero of="${dev}" seek="${seek_pos}" bs=1M count=100 oflag=direct conv=fsync status=none 2>/dev/null || true
+        fi
+        partprobe "${dev}" 2>/dev/null || true
+        udevadm settle 2>/dev/null || true
+      loop: "{{ osd_devices_to_wipe | default([]) }}"
+      ignore_errors: yes
+      when: osd_devices_to_wipe is defined and (osd_devices_to_wipe | length > 0)
+
+
+- name: Remove all Ceph packages and repository configurations
+  hosts: all
+  become: yes
+  tasks:
+    - name: Remove Ceph RPM packages (CentOS/RHEL/Rocky/Fedora)
+      ansible.builtin.shell: |
+        pkgs=$(rpm -qa --queryformat '%{NAME}\n' | grep -E '^(ceph|libceph|librados|librbd|librgw|python3-ceph|python3-rados|python3-rbd|python3-rgw|ibm-storage-ceph)' | sort -u)
+        if [ -n "$pkgs" ]; then
+          echo "$pkgs" | xargs -r dnf remove -y 2>/dev/null || echo "$pkgs" | xargs -r yum remove -y 2>/dev/null || true
+        fi
+      when: ansible_os_family == "RedHat" or ansible_distribution in ["CentOS", "RedHat", "Rocky", "Fedora"]
+      ignore_errors: yes
+
+    - name: Remove Ceph DEB packages (Debian/Ubuntu)
+      ansible.builtin.shell: |
+        pkgs=$(dpkg-query -W -f='${Package}\n' 2>/dev/null | grep -E '^(ceph|libceph|librados|librbd|librgw|python3-ceph|python3-rados|python3-rbd|python3-rgw)' || true)
+        if [ -n "$pkgs" ]; then
+          echo "$pkgs" | xargs -r apt-get purge -y 2>/dev/null || true
+          apt-get autoremove -y 2>/dev/null || true
+        fi
+      when: ansible_os_family == "Debian" or ansible_distribution in ["Debian", "Ubuntu"]
+      ignore_errors: yes
+
+    - name: Remove Ceph repository definitions and standalone binaries
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - /usr/local/sbin/cephadm-bootstrap
+        - /usr/share/ibm-storage-ceph-license
+        - /etc/yum.repos.d/ceph.repo
+        - /etc/yum.repos.d/ibm-storage-ceph.repo
+        - /etc/apt/sources.list.d/ceph.list
+
+    - name: Clean package manager cache (RedHat family)
+      ansible.builtin.shell: dnf clean all 2>/dev/null || yum clean all 2>/dev/null || true
+      when: ansible_os_family == "RedHat" or ansible_distribution in ["CentOS", "RedHat", "Rocky", "Fedora"]
+      ignore_errors: yes
+
+    - name: Clean package manager cache (Debian family)
+      ansible.builtin.shell: apt-get clean 2>/dev/null || true
+      when: ansible_os_family == "Debian" or ansible_distribution in ["Debian", "Ubuntu"]
+      ignore_errors: yes

@@ -57,9 +57,157 @@
         "osd_devices_by_host": { "{{ inventory_hostname }}": ["/dev/sdX"] }
     when: (osd_devices_to_wipe | length) == 0
 
+  - name: filter out system, boot, root, swap, and mounted devices from wipe list
+    ansible.builtin.shell: |
+      python3 - <<'EOF'
+      import sys, os, subprocess, json
+
+      raw_candidates = json.loads('''{{ osd_devices_to_wipe | to_json }}''')
+      protected = set()
+
+      # 1. Mount points from findmnt and /proc/mounts
+      try:
+          out = subprocess.run(['findmnt', '-rno', 'SOURCE'], capture_output=True, text=True).stdout
+          for line in out.splitlines():
+              line = line.strip()
+              if line.startswith('/dev/'):
+                  dev = line.split('[')[0]
+                  protected.add(dev)
+                  try:
+                      protected.add(os.path.realpath(dev))
+                  except Exception:
+                      pass
+      except Exception:
+          pass
+
+      try:
+          with open('/proc/mounts', 'r') as f:
+              for line in f:
+                  parts = line.split()
+                  if len(parts) >= 2 and parts[0].startswith('/dev/'):
+                      dev = parts[0].split('[')[0]
+                      protected.add(dev)
+                      try:
+                          protected.add(os.path.realpath(dev))
+                      except Exception:
+                          pass
+      except Exception:
+          pass
+
+      # 2. Swap devices from /proc/swaps and swapon
+      try:
+          with open('/proc/swaps', 'r') as f:
+              for line in f.readlines()[1:]:
+                  parts = line.split()
+                  if parts and parts[0].startswith('/dev/'):
+                      protected.add(parts[0])
+                      try:
+                          protected.add(os.path.realpath(parts[0]))
+                      except Exception:
+                          pass
+      except Exception:
+          pass
+
+      # 3. Non-Ceph LVM PVs
+      try:
+          pvs = subprocess.run(['pvs', '--noheadings', '-o', 'pv_name,vg_name'], capture_output=True, text=True).stdout
+          for line in pvs.splitlines():
+              parts = line.strip().split()
+              if len(parts) >= 2:
+                  pv, vg = parts[0], parts[1]
+                  if 'ceph' not in vg.lower():
+                      protected.add(pv)
+                      try:
+                          protected.add(os.path.realpath(pv))
+                      except Exception:
+                          pass
+      except Exception:
+          pass
+
+      # 4. Resolve all ancestors (parents) and descendants (children/partitions) of protected devices
+      all_protected = set(protected)
+      for dev in list(protected):
+          try:
+              res = subprocess.run(['lsblk', '-p', '-r', '-s', '-n', '-o', 'NAME', dev], capture_output=True, text=True)
+              for l in res.stdout.splitlines():
+                  if l.strip():
+                      all_protected.add(l.strip())
+                      try:
+                          all_protected.add(os.path.realpath(l.strip()))
+                      except Exception:
+                          pass
+          except Exception:
+              pass
+          try:
+              res = subprocess.run(['lsblk', '-p', '-r', '-n', '-o', 'NAME', dev], capture_output=True, text=True)
+              for l in res.stdout.splitlines():
+                  if l.strip():
+                      all_protected.add(l.strip())
+                      try:
+                          all_protected.add(os.path.realpath(l.strip()))
+                      except Exception:
+                          pass
+          except Exception:
+              pass
+
+      safe = []
+      for cand in raw_candidates:
+          cand = cand.strip()
+          if not cand or not os.path.exists(cand):
+              continue
+          real_cand = os.path.realpath(cand)
+          if cand in all_protected or real_cand in all_protected:
+              continue
+          try:
+              res = subprocess.run(['lsblk', '-p', '-r', '-n', '-o', 'MOUNTPOINT', cand], capture_output=True, text=True)
+              mounts = [m for m in res.stdout.splitlines() if m.strip()]
+              if mounts:
+                  continue
+          except Exception:
+              pass
+          safe.append(cand)
+
+      print(json.dumps(safe))
+      EOF
+    register: safe_osd_devices_json
+    changed_when: false
+
+  - name: set safe OSD devices fact
+    ansible.builtin.set_fact:
+      safe_osd_devices_to_wipe: "{{ safe_osd_devices_json.stdout | from_json }}"
+
   - name: wipe OSD devices
-    shell: "wipefs -a {{ item }}"
-    loop: "{{ osd_devices_to_wipe }}"
+    ansible.builtin.shell: |
+      dev="{{ item }}"
+      [ -b "$dev" ] || exit 0
+
+      # Inline safety assertions to guarantee boot, root, swap, and mounted disks are never touched
+      if findmnt -n -o SOURCE "$dev" >/dev/null 2>&1 || grep -q "^$dev " /proc/mounts 2>/dev/null; then
+        echo "CRITICAL: $dev is currently mounted. Skipping!" >&2
+        exit 0
+      fi
+
+      if lsblk -p -r -n -o MOUNTPOINT "$dev" 2>/dev/null | grep -qv '^$'; then
+        echo "CRITICAL: $dev contains mounted partitions. Skipping!" >&2
+        exit 0
+      fi
+
+      if grep -q "^$dev " /proc/swaps 2>/dev/null || swapon --show=NAME --noheadings 2>/dev/null | grep -q "^$dev"; then
+        echo "CRITICAL: $dev is active swap. Skipping!" >&2
+        exit 0
+      fi
+
+      root_src=$(findmnt -n -o SOURCE / 2>/dev/null || true)
+      if [ -n "$root_src" ]; then
+        root_ancestors=$(lsblk -p -r -s -n -o NAME "$root_src" 2>/dev/null || echo "$root_src")
+        if echo "$root_ancestors" | grep -qx "$dev" || [ "$(realpath "$root_src" 2>/dev/null)" = "$(realpath "$dev" 2>/dev/null)" ]; then
+          echo "CRITICAL: $dev is the root disk ($root_src). Skipping!" >&2
+          exit 0
+        fi
+      fi
+
+      wipefs -a "$dev"
+    loop: "{{ safe_osd_devices_to_wipe | default([]) }}"
     ignore_errors: yes
 
   - name: check for osd logrotate config
