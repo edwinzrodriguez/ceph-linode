@@ -51,45 +51,45 @@
     run_once: true
     delegate_to: localhost
 
+  # IBM Cloud images point BaseOS/AppStream at mirrors.adn.networklayer.com, which
+  # returns 403 from these VPC hosts. Rewrite baseurls in place — never delete
+  # repo files first (a failed reinstall previously left hosts with only EPEL/Ceph).
   - name: Fix broken CentOS Stream repositories mirror
     ansible.builtin.shell:
       cmd: |
-        if grep -q "http://mirrors.adn.networklayer.com" /etc/yum.repos.d/centos.repo; then
-          echo "Detected problematic mirror. Reinstalling centos-stream-repos and centos-gpg-keys..."
-          # Remove broken repo files before reinstalling
-          rm -f /etc/yum.repos.d/centos.repo /etc/yum.repos.d/centos-addons.repo
-          # Download official repos and keys
-          # Note: We use --force and --nodeps to ensure we overwrite the broken ones even if dnf is in a weird state
-          MAJOR="{{ ansible_distribution_major_version }}"
-          URL="https://mirror.stream.centos.org/${MAJOR}-stream/BaseOS/x86_64/os/Packages/"
-          REPO_PKG=$(curl -s $URL | grep -oE "centos-stream-repos-${MAJOR}\.[0-9]-[0-9]+\.el${MAJOR}\.noarch\.rpm" | tail -1)
-          GPG_PKG=$(curl -s $URL | grep -oE "centos-gpg-keys-${MAJOR}\.[0-9]-[0-9]+\.el${MAJOR}\.noarch\.rpm" | tail -1)
-          if [ -n "$REPO_PKG" ] && [ -n "$GPG_PKG" ]; then
-            rpm -ivh --force --nodeps ${URL}${REPO_PKG} ${URL}${GPG_PKG}
-          else
-            echo "Failed to find repo or GPG packages for CentOS Stream ${MAJOR}"
-            exit 1
-          fi
+        set -eu
+        # Use compgen (not bash array length) so Ansible/Jinja does not mangle the script.
+        if ! compgen -G '/etc/yum.repos.d/centos*.repo' > /dev/null; then
+          exit 0
         fi
+        if ! grep -q "mirrors.adn.networklayer.com" /etc/yum.repos.d/centos*.repo; then
+          exit 0
+        fi
+        echo "Rewriting IBM private CentOS mirror URLs to mirror.stream.centos.org"
+        sed -i \
+          -e 's|http://mirrors\.adn\.networklayer\.com/centos-stream/|https://mirror.stream.centos.org/|g' \
+          -e 's|http://mirrors\.adn\.networklayer\.com/centos/|https://mirror.stream.centos.org/|g' \
+          -e 's|http://mirrors\.adn\.networklayer\.com/|https://mirror.stream.centos.org/|g' \
+          /etc/yum.repos.d/centos*.repo
     when: ansible_distribution == 'CentOS' and ansible_distribution_major_version | int >= 9
-    ignore_errors: yes
 
-  - name: Fix broken Rocky Linux repositories
+  - name: Fix broken Rocky Linux repositories mirror
     ansible.builtin.shell:
       cmd: |
-        if grep -q "http://mirrors.adn.networklayer.com" /etc/yum.repos.d/rocky*.repo; then
-          echo "Detected problematic mirror. Reinstalling rocky-repos..."
-          # Capture current version of rocky-repos
-          VERSION_SPEC=$(rpm -q --queryformat '%{VERSION}-%{RELEASE}.%{ARCH}' rocky-repos)
-          # Remove all files added by rocky-repos before reinstalling
-          rpm -ql rocky-repos | grep -E '^/etc/yum.repos.d/.*repo' | xargs rm -f
-          # Download and install official repo package
-          # Note: We use --force and --nodeps to ensure we overwrite the broken ones even if dnf is in a weird state
-          URL="https://download.rockylinux.org/pub/rocky/10/BaseOS/x86_64/os/Packages/r/rocky-repos-${VERSION_SPEC}.rpm"
-          rpm -ivh --force --nodeps ${URL}
+        set -eu
+        # Use compgen (not bash array length) so Ansible/Jinja does not mangle the script.
+        if ! compgen -G '/etc/yum.repos.d/rocky*.repo' > /dev/null; then
+          exit 0
         fi
+        if ! grep -q "mirrors.adn.networklayer.com" /etc/yum.repos.d/rocky*.repo; then
+          exit 0
+        fi
+        echo "Rewriting IBM private Rocky mirror URLs to download.rockylinux.org"
+        # IBM baseurl -> official CDN (path after /rocky/ is unchanged)
+        sed -i \
+          's|http://mirrors\.adn\.networklayer\.com/rocky/|https://download.rockylinux.org/pub/rocky/|g' \
+          /etc/yum.repos.d/rocky*.repo
     when: ansible_distribution == 'Rocky' and ansible_distribution_major_version | int >= 10
-    ignore_errors: yes
 
   # coredump capture setup
   - name: create crash directory
@@ -293,17 +293,20 @@
       - name: Stash Ceph-related yum repo files during OS update
         ansible.builtin.shell: |
           set -eu
-          mkdir -p /etc/yum.repos.d/.disabled-os-update
-          # Community (ceph.repo), IBM, and any other *ceph* file-based repos
-          find /etc/yum.repos.d -maxdepth 1 -type f -iname '*ceph*.repo' -print0 \
-            | xargs -0 -r mv -t /etc/yum.repos.d/.disabled-os-update/
+          # Keep stash outside yum.repos.d so a bad glob can never sweep OS repos.
+          stash=/var/tmp/ceph-repos-disabled-os-update
+          mkdir -p "$stash"
+          # Community (ceph.repo), IBM, and any other *ceph* file-based repos.
+          # find -exec ... {} + does not run mv when there are no matches.
+          find /etc/yum.repos.d -maxdepth 1 -type f -iname '*ceph*.repo' \
+            -exec mv -t "$stash/" {} +
           # RHSM-managed Ceph repos (rhceph-*-rpms, etc.)
-          : > /etc/yum.repos.d/.disabled-os-update/rhsm-ceph-repos.list
+          : > "$stash/rhsm-ceph-repos.list"
           if command -v subscription-manager >/dev/null 2>&1; then
             while read -r rid; do
               [ -n "${rid}" ] || continue
               subscription-manager repos --disable="${rid}" || true
-              echo "${rid}" >> /etc/yum.repos.d/.disabled-os-update/rhsm-ceph-repos.list
+              echo "${rid}" >> "$stash/rhsm-ceph-repos.list"
             done < <(
               subscription-manager repos --list-enabled 2>/dev/null \
                 | awk -F': ' '/Repo ID:/{print $2}' \
@@ -343,16 +346,22 @@
       - name: Restore Ceph-related yum repos after OS update
         ansible.builtin.shell: |
           set -eu
-          if [ -d /etc/yum.repos.d/.disabled-os-update ]; then
-            find /etc/yum.repos.d/.disabled-os-update -maxdepth 1 -type f -name '*.repo' -print0 \
-              | xargs -0 -r mv -t /etc/yum.repos.d/
-          fi
-          if [ -f /etc/yum.repos.d/.disabled-os-update/rhsm-ceph-repos.list ]; then
-            while read -r rid; do
-              [ -n "${rid}" ] || continue
-              subscription-manager repos --enable="${rid}" 2>/dev/null || true
-            done < /etc/yum.repos.d/.disabled-os-update/rhsm-ceph-repos.list
-          fi
+          # Prefer the new stash location; also drain the old in-tree path
+          # from earlier playbook revisions.
+          for stash in /var/tmp/ceph-repos-disabled-os-update /etc/yum.repos.d/.disabled-os-update; do
+            if [ -d "$stash" ]; then
+              # Only restore Ceph-named repo files, never an arbitrary *.repo set.
+              find "$stash" -maxdepth 1 -type f -iname '*ceph*.repo' \
+                -exec mv -t /etc/yum.repos.d/ {} +
+            fi
+            if [ -f "$stash/rhsm-ceph-repos.list" ]; then
+              while read -r rid; do
+                [ -n "${rid}" ] || continue
+                subscription-manager repos --enable="${rid}" 2>/dev/null || true
+              done < "$stash/rhsm-ceph-repos.list"
+              rm -f "$stash/rhsm-ceph-repos.list"
+            fi
+          done
         args:
           executable: /bin/bash
 
