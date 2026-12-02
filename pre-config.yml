@@ -364,21 +364,6 @@
       - upgrade_all is defined
       - upgrade_all is changed
 
-  - name: Install systemtap and related packages
-    ansible.builtin.dnf:
-      name:
-        - systemtap
-        - systemtap-runtime
-        - elfutils-debuginfod-client
-      state: present
-    when: ansible_distribution_major_version | int >= 9
-
-  - name: Run stap-prep
-    ansible.builtin.shell:
-      cmd: stap-prep
-    when: ansible_distribution_major_version | int >= 9
-    ignore_errors: yes
-
   - name: Configure debuginfod for Rocky Linux 10
     ansible.builtin.copy:
       dest: /etc/profile.d/debuginfod.sh
