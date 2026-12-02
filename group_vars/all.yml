@@ -3,10 +3,10 @@ ssh_user_home: /root
 #ssh_user: "{{ 'ubuntu' if ansible_distribution == 'Ubuntu' else 'vpcuser' }}"
 #ssh_user_home: "{{ '/home/ubuntu' if ansible_distribution == 'Ubuntu' else '/home/vpcuser' }}"
 # RELEASE must be a tagged version or release branch to pull cephadm from, probably just use the latest release, not main!
-RELEASE: tentacle
+RELEASE: umbrella
 # CEPHADM_REPO is the branch to actually deploy
 # It can be a dev branch, e.g. CEPHADM_REPO: --dev wip-batrick-testing-20230808.012511
-CEPHADM_REPO: --release tentacle
+CEPHADM_REPO: --release umbrella
 # Set to true to install IBM Storage Ceph tooling (adds the IBM dnf repo, installs
 # ibm-storage-ceph-license, accepts the license, and pulls the IBM-flavored `cephadm`).
 # When false (the default), `dnf install cephadm` resolves to community cephadm and
@@ -14,7 +14,7 @@ CEPHADM_REPO: --release tentacle
 use_ibm_storage_ceph: false
 
 # Container image to use for cephadm bootstrap (and other cephadm operations when needed)
-CEPH_IMAGE: "quay.io/ceph/ceph:v20.2.0"
+CEPH_IMAGE: "quay.io/ceph/ceph:v21.2.0"
 #CEPH_IMAGE: "quay.ceph.io/edrodrig/ceph-v20.2.0:latest"
 #CEPH_IMAGE: "quay.ceph.io/ceph-ci/ceph:ceph-lockstat-centos-stream9-x86_64-devel"
 #CEPH_IMAGE: "quay.ceph.io/edrodrig/ceph-v20.3.0-5774-g97aabdd9"
