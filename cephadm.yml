@@ -267,12 +267,12 @@
   - name: cephadm registry-login on all cephadm nodes
     shell: >
       cephadm registry-login
-      --registry-url {{ item.url }}
-      --registry-username {{ item.username }}
-      --registry-password {{ item.password }} &&
-      podman login {{ item.url }}
-      -u {{ item.username }}
-      -p {{ item.password }}
+      --registry-url {{ item.url | quote }}
+      --registry-username {{ item.username | quote }}
+      --registry-password {{ item.password | quote }} &&
+      podman login {{ item.url | quote }}
+      -u {{ item.username | quote }}
+      -p {{ item.password | quote }}
     loop: "{{ (hostvars['localhost']['registry_credentials'] | from_json) if 'registry_credentials' in hostvars['localhost'] else [] }}"
     when:
       - item.url | length > 0
