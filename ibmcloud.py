@@ -15,6 +15,7 @@
 import argparse
 import binascii
 import errno
+import fnmatch
 import json
 import logging
 import math
@@ -1375,8 +1376,8 @@ class CephIbmCloud:
         self._write_inventory(instances)
 
     @busy_retry()
-    def _do_destroy(self):
-        for i in list(self.instances()):
+    def _do_destroy(self, instances):
+        for i in instances:
             iid = i.get("id")
             logging.info(f"destroy {i.get('name')}")
             self._delete_floating_ips(i)
@@ -1392,22 +1393,25 @@ class CephIbmCloud:
             logging.exception(e)
             os._exit(1)
 
-    def destroy(self, **kwargs):
-        logging.info(f"destroy {kwargs}")
+    def destroy(self, nodes=None, **kwargs):
+        logging.info(f"destroy {kwargs} nodes={nodes}")
         self._parse_common_options(**kwargs)
 
-        self._do_destroy()
+        patterns = list(nodes or [])
+        selected = self._filter_instances_by_name(self.instances(), patterns)
+        logging.info(
+            "destroying %d instance(s): %s"
+            % (len(selected), ", ".join(self._instance_name(i) for i in selected))
+        )
+        self._do_destroy(selected)
 
-        # clear inventory file or else launch.sh won't create ibmnodes
-        ansible_inv_file = os.getenv("ANSIBLE_INVENTORY")
-        if not ansible_inv_file:
-            ansible_inv_file = "ansible_inventory"
-        try:
-            os.unlink(ansible_inv_file)
-            logging.info("removed ansible inventory file %s" % ansible_inv_file)
-        except OSError as e:
-            if e.errno != errno.ENOENT:
-                raise e
+        # clear inventory file or else launch.sh won't create ibmnodes;
+        # for a partial destroy, rewrite inventory for remaining nodes
+        if patterns:
+            excluded = {self._instance_name(i) for i in selected}
+            self._refresh_inventory_excluding(excluded)
+        else:
+            self._clear_inventory_file()
 
     @busy_retry()
     def _do_nuke(self, sema, node):
@@ -1427,25 +1431,30 @@ class CephIbmCloud:
             logging.exception(e)
             os._exit(1)
 
-    def nuke(self, **kwargs):
-        logging.info(f"nuke {kwargs}")
+    def nuke(self, nodes=None, **kwargs):
+        logging.info(f"nuke {kwargs} nodes={nodes}")
         self._parse_common_options(**kwargs)
+
+        patterns = list(nodes or [])
+        selected = self._filter_instances_by_name(self.instances(), patterns)
+        logging.info(
+            "nuking %d instance(s): %s"
+            % (len(selected), ", ".join(self._instance_name(i) for i in selected))
+        )
 
         nuke_semaphore = BoundedSemaphore(10)
         with ThreadPoolExecutor(max_workers=50) as executor:
             executor.map(
-                lambda node: self._nuke(nuke_semaphore, node), self.instances()
+                lambda node: self._nuke(nuke_semaphore, node), selected
             )
 
-        # clear inventory file or else launch.sh won't create ibmnodes
-        ansible_inv_file = os.getenv("ANSIBLE_INVENTORY")
-        if not ansible_inv_file:
-            ansible_inv_file = "ansible_inventory"
-        try:
-            os.unlink(ansible_inv_file)
-        except OSError as e:
-            if e.errno != errno.ENOENT:
-                raise e
+        # clear inventory file or else launch.sh won't create ibmnodes;
+        # for a partial nuke, rewrite inventory for remaining nodes
+        if patterns:
+            excluded = {self._instance_name(i) for i in selected}
+            self._refresh_inventory_excluding(excluded)
+        else:
+            self._clear_inventory_file()
 
     def wait(self, **kwargs):
         logging.info(f"wait {kwargs}")
@@ -1630,6 +1639,54 @@ class CephIbmCloud:
     def _instance_name(self, inst):
         return inst.get("name") or inst.get("id") or "<unknown>"
 
+    def _name_matches(self, name, patterns):
+        if not patterns:
+            return True
+        return any(fnmatch.fnmatchcase(name, pattern) for pattern in patterns)
+
+    def _filter_instances_by_name(self, instances, patterns=None):
+        instances = list(instances)
+        if not patterns:
+            return instances
+        matched = [
+            inst
+            for inst in instances
+            if self._name_matches(self._instance_name(inst), patterns)
+        ]
+        if not matched:
+            raise RuntimeError(f"no instances matched: {' '.join(patterns)}")
+        return matched
+
+    def _ansible_inventory_path(self):
+        return os.getenv("ANSIBLE_INVENTORY") or "ansible_inventory"
+
+    def _clear_inventory_file(self):
+        ansible_inv_file = self._ansible_inventory_path()
+        try:
+            os.unlink(ansible_inv_file)
+            logging.info("removed ansible inventory file %s" % ansible_inv_file)
+        except OSError as e:
+            if e.errno != errno.ENOENT:
+                raise e
+
+    def _refresh_inventory_excluding(self, excluded_names):
+        """Rewrite inventory for remaining cluster nodes after a partial destroy/nuke."""
+        existing_by_name = {
+            inst.get("name"): inst
+            for inst in self.instances()
+            if inst.get("name") and inst.get("name") not in excluded_names
+        }
+        remaining = []
+        for machine, i in self._iter_cluster_nodes():
+            label = self._node_label(machine, i)
+            if label not in existing_by_name:
+                continue
+            remaining.append(self._finalize_instance(machine, existing_by_name[label]))
+        if remaining:
+            self._write_inventory(remaining)
+        else:
+            self._clear_inventory_file()
+
     def _is_bare_metal_instance(self, inst):
         profile = inst.get("profile") or {}
         if profile.get("family") == "bare_metal":
@@ -1704,7 +1761,7 @@ class CephIbmCloud:
             f"bare metal {action_type} not supported by installed ibm_vpc SDK"
         )
 
-    def _cluster_instance_items(self):
+    def _cluster_instance_items(self, patterns=None):
         existing_by_name = {
             inst.get("name"): inst
             for inst in self.instances()
@@ -1713,9 +1770,13 @@ class CephIbmCloud:
         items = []
         for machine, i in self._iter_cluster_nodes():
             label = self._node_label(machine, i)
+            if not self._name_matches(label, patterns):
+                continue
             if label not in existing_by_name:
                 raise RuntimeError(f"missing instance {label}")
             items.append((machine, i, existing_by_name[label]))
+        if patterns and not items:
+            raise RuntimeError(f"no instances matched: {' '.join(patterns)}")
         return items
 
     def _get_instance_current(self, inst):
@@ -1889,12 +1950,16 @@ class CephIbmCloud:
                 f"{zone:<{ZONE_W}}"
             )
 
-    def down(self, **kwargs):
-        logging.info(f"down {kwargs}")
+    def down(self, nodes=None, **kwargs):
+        logging.info(f"down {kwargs} nodes={nodes}")
         self._parse_common_options(**kwargs)
 
-        nodes = list(self.instances())
-        logging.info(f"stopping {len(nodes)} instances")
+        patterns = list(nodes or [])
+        selected = self._filter_instances_by_name(self.instances(), patterns)
+        logging.info(
+            "stopping %d instance(s): %s"
+            % (len(selected), ", ".join(self._instance_name(i) for i in selected))
+        )
 
         # Stop in parallel (same style as launch/nuke)
         def _stop_one(inst):
@@ -1926,14 +1991,18 @@ class CephIbmCloud:
             self._wait_for_instance_status(iid, "stopped")
 
         with ThreadPoolExecutor(max_workers=20) as ex:
-            list(ex.map(_stop_one, nodes))
+            list(ex.map(_stop_one, selected))
 
-    def up(self, **kwargs):
-        logging.info(f"up {kwargs}")
+    def up(self, nodes=None, **kwargs):
+        logging.info(f"up {kwargs} nodes={nodes}")
         self._parse_common_options(**kwargs)
 
-        nodes = list(self.instances())
-        logging.info(f"starting {len(nodes)} instances")
+        patterns = list(nodes or [])
+        selected = self._filter_instances_by_name(self.instances(), patterns)
+        logging.info(
+            "starting %d instance(s): %s"
+            % (len(selected), ", ".join(self._instance_name(i) for i in selected))
+        )
 
         def _start_one(inst):
             iid = inst.get("id")
@@ -1964,13 +2033,14 @@ class CephIbmCloud:
             self._wait_for_instance_status(iid, "running")
 
         with ThreadPoolExecutor(max_workers=20) as ex:
-            list(ex.map(_start_one, nodes))
+            list(ex.map(_start_one, selected))
 
-    def reinitialize(self, **kwargs):
-        logging.info(f"reinitialize {kwargs}")
+    def reinitialize(self, nodes=None, **kwargs):
+        logging.info(f"reinitialize {kwargs} nodes={nodes}")
         self._parse_common_options(**kwargs)
 
-        items = self._cluster_instance_items()
+        patterns = list(nodes or [])
+        items = self._cluster_instance_items(patterns)
         instances = [inst for _machine, _i, inst in items]
         self._verify_all_stopped(instances)
 
@@ -2000,11 +2070,52 @@ class CephIbmCloud:
         with ThreadPoolExecutor(max_workers=10) as ex:
             list(ex.map(_reinit_one, items))
 
-        instances = self._gather_cluster_instances()
+        # Refresh ssh keys on reinitialized nodes, then rewrite inventory.
+        # Partial reinitialize only requires selected nodes; full requires all.
+        if patterns:
+            existing_by_name = {
+                inst.get("name"): inst
+                for inst in self.instances()
+                if inst.get("name")
+            }
+            selected = []
+            inventory = []
+            for machine, i in self._iter_cluster_nodes():
+                label = self._node_label(machine, i)
+                if label not in existing_by_name:
+                    if self._name_matches(label, patterns):
+                        raise RuntimeError(f"missing instance {label}")
+                    continue
+                finalized = self._finalize_instance(machine, existing_by_name[label])
+                inventory.append(finalized)
+                if self._name_matches(label, patterns):
+                    selected.append(finalized)
+            with ThreadPoolExecutor(max_workers=50) as executor:
+                for inst in selected:
+                    executor.submit(self._ensure_root_authorized_keys, inst)
+            self._write_inventory(inventory)
+        else:
+            instances = self._gather_cluster_instances()
+            with ThreadPoolExecutor(max_workers=50) as executor:
+                for inst in instances:
+                    executor.submit(self._ensure_root_authorized_keys, inst)
+            self._write_inventory(instances)
+
+    def ensure_root_keys(self, nodes=None, **kwargs):
+        logging.info(f"ensure_root_keys {kwargs} nodes={nodes}")
+        self._parse_common_options(**kwargs)
+
+        patterns = list(nodes or [])
+        items = self._cluster_instance_items(patterns)
+        selected = [inst for _machine, _i, inst in items]
+        logging.info(
+            "ensuring root authorized_keys on %d instance(s): %s"
+            % (len(selected), ", ".join(self._instance_name(i) for i in selected))
+        )
+
         with ThreadPoolExecutor(max_workers=50) as executor:
-            for inst in instances:
+            for inst in selected:
                 executor.submit(self._ensure_root_authorized_keys, inst)
-        self._write_inventory(instances)
 
 
 def main(argv):
@@ -2020,15 +2131,19 @@ def main(argv):
 
     subparsers.add_parser("launch")
     subparsers.add_parser("update_inventory")
-    subparsers.add_parser("destroy")
-    subparsers.add_parser("nuke")
+
+    nodes_help = (
+        "Optional node name patterns (fnmatch), e.g. mon-002 'client2-*'. "
+        "Quote patterns to avoid shell globbing."
+    )
+    for cmd in ("destroy", "nuke", "reinitialize", "down", "up", "ensure_root_keys"):
+        cmd_parser = subparsers.add_parser(cmd)
+        cmd_parser.add_argument("nodes", nargs="*", help=nodes_help)
+
     subparsers.add_parser("wait")
     subparsers.add_parser("list")
     subparsers.add_parser("report")
     subparsers.add_parser("types")
-    subparsers.add_parser("down")
-    subparsers.add_parser("up")
-    subparsers.add_parser("reinitialize")
 
     images_parser = subparsers.add_parser("images")
     images_parser.add_argument(
