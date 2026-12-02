@@ -48,7 +48,7 @@
       mode: '0600'
     when: local_docker_config.stat.exists
 
-- hosts: mons mgrs osds mdss grafana-servers clients ganeshas
+- hosts: mons mgrs osds mdss grafanas clients ganeshas
   become: yes
   tasks:
   - name: setup bootstrap monitor ssh key
